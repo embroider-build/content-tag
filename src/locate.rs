@@ -4,6 +4,7 @@ use swc_ecma_ast::{
     ClassMember, ContentTagContent, ContentTagEnd, ContentTagExpression, ContentTagMember,
     ContentTagStart,
 };
+use swc_ecma_parser::lexer::ScannedContentTag;
 use swc_ecma_visit::{Visit, VisitWith};
 
 #[derive(Default, Debug)]
@@ -43,7 +44,7 @@ impl LocateContentTagVisitor {
     ) {
         let occurrence = Occurrence {
             kind,
-            tag_name: "template".to_owned(),
+            tag_name: self.tag_name(opening.span),
             contents: contents.value.to_string(),
             range: Range::new(&self.src, self.start_pos, span, self.is_ascii),
             start_range: Range::new(&self.src, self.start_pos, &opening.span, self.is_ascii),
@@ -52,6 +53,16 @@ impl LocateContentTagVisitor {
         };
 
         self.occurrences.push(occurrence);
+    }
+}
+
+impl LocateContentTagVisitor {
+    // The syntax tree does not record a content tag's name, so it is read
+    // from its opening tag, `<name>`.
+    fn tag_name(&self, opening: Span) -> String {
+        let start = (opening.lo - self.start_pos).0 as usize;
+        let end = (opening.hi - self.start_pos).0 as usize;
+        self.src[start + 1..end - 1].to_owned()
     }
 }
 
@@ -95,6 +106,59 @@ impl Visit for LocateContentTagVisitor {
     }
 }
 
+/// Builds an occurrence for a content tag that swc's lexer found without
+/// parsing, in a file the parser could not read. Whether it is a class member
+/// is a guess.
+pub fn scanned_occurrence(src: &str, tag: &ScannedContentTag, is_ascii: bool) -> Occurrence {
+    let range = |start, end| Range::from_offsets(src, start, end, is_ascii);
+    let open = &tag.open;
+    Occurrence {
+        kind: if tag.in_class_body {
+            ContentTagKind::ClassMember
+        } else {
+            ContentTagKind::Expression
+        },
+        tag_name: open.name.clone(),
+        contents: src[open.content_start..tag.end].to_owned(),
+        range: range(open.start, tag.close_end),
+        start_range: range(open.start, open.content_start),
+        content_range: range(open.content_start, tag.end),
+        end_range: range(tag.end, tag.close_end),
+    }
+}
+
+impl Occurrence {
+    /// The tag's name, such as `template`.
+    pub fn tag_name(&self) -> &str {
+        &self.tag_name
+    }
+
+    /// The text between the opening and closing tags.
+    pub fn contents(&self) -> &str {
+        &self.contents
+    }
+
+    /// Whether the tag is directly inside a class body.
+    pub fn is_class_member(&self) -> bool {
+        self.kind == ContentTagKind::ClassMember
+    }
+
+    /// The byte offsets where the whole tag starts and ends.
+    pub fn byte_range(&self) -> (usize, usize) {
+        (self.range.start_byte, self.range.end_byte)
+    }
+}
+
+impl Range {
+    pub fn start_byte(&self) -> usize {
+        self.start_byte
+    }
+
+    pub fn end_byte(&self) -> usize {
+        self.end_byte
+    }
+}
+
 #[derive(Serialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Occurrence {
@@ -122,8 +186,16 @@ pub struct Range {
 }
 impl Range {
     pub fn new(src: &str, start_pos: BytePos, span: &Span, is_ascii: bool) -> Range {
-        let start_byte = (span.lo - start_pos).0 as usize;
-        let end_byte = (span.hi - start_pos).0 as usize;
+        Self::from_offsets(
+            src,
+            (span.lo - start_pos).0 as usize,
+            (span.hi - start_pos).0 as usize,
+            is_ascii,
+        )
+    }
+
+    /// The range from `start_byte` to `end_byte` in `src`.
+    pub fn from_offsets(src: &str, start_byte: usize, end_byte: usize, is_ascii: bool) -> Range {
         if is_ascii {
             // For ASCII sources, byte/char/utf16 offsets are all identical.
             Range {
@@ -522,6 +594,139 @@ fn test_inner_expression() {
             },
             tag_name: "template".into(),
             kind: ContentTagKind::Expression
+        }]
+    );
+}
+
+// For an ASCII source, every kind of offset in a range is the same.
+#[cfg(test)]
+fn ascii_range(start: usize, end: usize) -> Range {
+    Range {
+        start_byte: start,
+        end_byte: end,
+        start_char: start,
+        end_char: end,
+        start_utf16_codepoint: start,
+        end_utf16_codepoint: end,
+    }
+}
+
+// A preprocessor that reads `tags`, with no output.
+#[cfg(test)]
+fn reading(tags: &[&str]) -> Preprocessor {
+    Preprocessor::with_config(crate::Config {
+        parser: Some(Box::new(crate::TagNames::new(tags.iter().copied()))),
+    })
+    .unwrap()
+}
+
+#[test]
+fn test_custom_tag_name() {
+    let p = reading(&["jsx"]);
+    let output = p.parse("<jsx>hi</jsx>", Default::default()).unwrap();
+    assert_eq!(
+        output,
+        vec![Occurrence {
+            kind: ContentTagKind::Expression,
+            tag_name: "jsx".into(),
+            contents: "hi".into(),
+            range: ascii_range(0, 13),
+            start_range: ascii_range(0, 5),
+            content_range: ascii_range(5, 7),
+            end_range: ascii_range(7, 13),
+        }]
+    );
+}
+
+#[test]
+fn test_custom_tag_name_ignores_template() {
+    let p = reading(&["jsx"]);
+    let output = p.parse("let x = <template>hi</template>", Default::default());
+    assert!(
+        output.map_or(true, |occurrences| occurrences.is_empty()),
+        "<template> should not be read as a content tag"
+    );
+}
+
+#[test]
+fn test_default_tag_name_ignores_other_tags() {
+    let p = Preprocessor::new();
+    let output = p.parse("let x = <jsx>hi</jsx>", Default::default());
+    assert!(
+        output.map_or(true, |occurrences| occurrences.is_empty()),
+        "<jsx> should not be read as a content tag"
+    );
+}
+
+#[test]
+fn test_several_tag_names() {
+    let p = reading(&["template", "style"]);
+    let output = p
+        .parse(
+            "let a = <template>x</template>;\nlet b = <style>y</style>;",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        output
+            .iter()
+            .map(|o| (o.tag_name.as_str(), o.contents.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("template", "x"), ("style", "y")]
+    );
+}
+
+#[test]
+fn test_default_parser_ends_at_the_first_closing_tag() {
+    let p = Preprocessor::new();
+    let output = p
+        .parse(
+            "class A { <template><template>a</template></template> }",
+            Default::default(),
+        )
+        .map(|occurrences| occurrences[0].contents.clone());
+    assert_eq!(output.ok(), None, "the second closing tag is a parse error");
+}
+
+// Ends each content tag at its last closing tag in the file.
+#[cfg(test)]
+struct LastClosingTag(Vec<String>);
+
+#[cfg(test)]
+impl crate::ContentTagParser for LastClosingTag {
+    fn tags(&self) -> &[String] {
+        &self.0
+    }
+
+    fn find_end(
+        &self,
+        source: &str,
+        open: &crate::OpenTag,
+    ) -> Result<usize, crate::ContentTagError> {
+        source
+            .rfind(&format!("</{}>", open.name))
+            .ok_or_else(|| crate::ContentTagError::new(open.content_start, "no closing tag"))
+    }
+}
+
+#[test]
+fn test_parser_decides_where_the_content_ends() {
+    let p = Preprocessor::with_config(crate::Config {
+        parser: Some(Box::new(LastClosingTag(vec!["template".into()]))),
+    })
+    .unwrap();
+    let src = r#"class A { <template><table><template id="row"><tr></tr></template></table></template> }"#;
+    let output = p.parse(src, Default::default()).unwrap();
+    assert_eq!(
+        output,
+        vec![Occurrence {
+            kind: ContentTagKind::ClassMember,
+            tag_name: "template".into(),
+            contents: r#"<table><template id="row"><tr></tr></template></table>"#.into(),
+            range: ascii_range(10, 85),
+            start_range: ascii_range(10, 20),
+            content_range: ascii_range(20, 74),
+            end_range: ascii_range(74, 85),
         }]
     );
 }

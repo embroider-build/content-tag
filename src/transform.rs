@@ -1,4 +1,4 @@
-use swc_common::Spanned;
+use swc_common::{BytePos, Span, Spanned};
 use swc_core::ecma::{
     ast::{
         BlockStmt, CallExpr, Callee, ClassMember, ContentTagExpression, ContentTagMember, Expr,
@@ -11,23 +11,66 @@ use swc_core::ecma::{
 #[cfg(test)]
 use swc_ecma_ast::Pass;
 use swc_ecma_ast::{
-    ContentTagContent, ExportDefaultExpr, ExprOrSpread, ModuleDecl, ModuleItem, Tpl, TplElement,
-    TsSatisfiesExpr, TsType,
+    ContentTagContent, ExportDefaultExpr, ExprOrSpread, Invalid, ModuleDecl, ModuleItem, Tpl,
+    TplElement, TsSatisfiesExpr, TsType,
 };
+use swc_ecma_parser::error::{Error, SyntaxError};
 
 use swc_atoms::Atom;
+
+/// The one content tag that has a built-in output.
+const EMBER_TAG: &str = "template";
 
 pub struct TransformVisitor<'a> {
     template_identifier: Ident,
     found_it: Option<&'a mut bool>,
+    // The source and where it starts, to read each content tag's name.
+    source: &'a str,
+    start_pos: BytePos,
+    /// The first error, from a content tag that has no built-in output.
+    pub error: Option<Error>,
 }
 
 impl<'a> TransformVisitor<'a> {
-    pub fn new(id: &Ident, found_it: Option<&'a mut bool>) -> Self {
+    pub fn new(
+        id: &Ident,
+        found_it: Option<&'a mut bool>,
+        source: &'a str,
+        start_pos: BytePos,
+    ) -> Self {
         TransformVisitor {
             template_identifier: id.clone(),
             found_it,
+            source,
+            start_pos,
+            error: None,
         }
+    }
+
+    // The name of the content tag whose opening tag is at `opening`. The
+    // syntax tree does not record it, so it is read from the source.
+    fn tag_name(&self, opening: Span) -> &'a str {
+        let start = (opening.lo - self.start_pos).0 as usize;
+        let end = (opening.hi - self.start_pos).0 as usize;
+        &self.source[start + 1..end - 1]
+    }
+
+    // Whether the content tag at `opening` has the built-in output. Records
+    // an error when it does not.
+    fn has_output(&mut self, opening: Span) -> bool {
+        let name = self.tag_name(opening);
+        if name == EMBER_TAG {
+            return true;
+        }
+        self.error.get_or_insert_with(|| {
+            Error::new(
+                opening,
+                SyntaxError::ContentTag(format!(
+                    "`<{name}>` content tags have no built-in output, so they need a transform"
+                )),
+            )
+        });
+        false
     }
     fn set_found_it(&mut self) {
         match self.found_it.as_mut() {
@@ -38,10 +81,13 @@ impl<'a> TransformVisitor<'a> {
     fn transform_tag_expression(&mut self, expr: &ContentTagExpression) -> Expr {
         let ContentTagExpression {
             span,
+            opening,
             contents,
             closing,
-            ..
         } = expr;
+        if !self.has_output(opening.span) {
+            return Expr::Invalid(Invalid { span: *span });
+        }
 
         Expr::Call(CallExpr {
             span: *span,
@@ -174,6 +220,9 @@ impl<'a> VisitMut for TransformVisitor<'a> {
             closing,
         }) = n
         {
+            if !self.has_output(opening.span) {
+                return;
+            }
             let call_expr = Expr::Call(CallExpr {
                 span: *span,
                 callee: Callee::Expr(Box::new(Expr::Ident(self.template_identifier.clone()))),
@@ -278,23 +327,61 @@ impl<'a> TransformVisitor<'a> {
     }
 }
 
+// swc's `test_inline_input_output` parses with a lexer that has no content tag
+// name, so it would not read any content tags. This parses the input with the
+// tag name set, then compares the output the same way.
+#[cfg(test)]
+fn test_transform(input: &str, expected: &str) {
+    use swc_common::FileName;
+    use swc_core::ecma::transforms::{base::fixer::fixer, base::hygiene::hygiene, testing::Tester};
+    use swc_ecma_ast::{noop_pass, Program};
+    use swc_ecma_parser::{lexer::Lexer, Parser, StringInput, Syntax};
+
+    let id = Ident::new_no_ctxt("template".into(), Default::default());
+    let parser = crate::TagNames::new(["template"]);
+    let (actual, expected) = Tester::run(|tester| {
+        let source_file = tester
+            .cm
+            .new_source_file(FileName::Real("input.js".into()).into(), input.to_string());
+        let lexer = Lexer::new(
+            Syntax::default(),
+            Default::default(),
+            StringInput::from(&*source_file),
+            Some(&tester.comments),
+        )
+        .with_content_tag_parser(&parser);
+        let module = Parser::new_from(lexer)
+            .parse_module()
+            .map_err(|err| err.into_diagnostic(tester.handler).emit())?;
+        let actual = Program::Module(module)
+            .apply(
+                TransformVisitor::new(&id, None, &source_file.src, source_file.start_pos)
+                    .into_pass(),
+            )
+            .apply(hygiene())
+            .apply(fixer(Some(&tester.comments)));
+        let actual = tester.print(&actual, &Default::default());
+
+        let expected = tester.apply_transform(
+            noop_pass(),
+            "expected.js",
+            Syntax::default(),
+            Some(true),
+            expected,
+        )?;
+        let expected = tester.print(&expected, &Default::default());
+
+        Ok((actual, expected))
+    });
+
+    assert_eq!(actual, expected, "\nInput:\n{input}");
+}
+
 macro_rules! test {
     ($test_name:ident, $input:expr, $expected:expr) => {
         #[test]
         fn $test_name() {
-            swc_core::ecma::transforms::testing::test_inline_input_output(
-                Default::default(),
-                true.into(),
-                |_| {
-                    TransformVisitor::new(
-                        &Ident::new_no_ctxt("template".into(), Default::default()),
-                        None,
-                    )
-                    .into_pass()
-                },
-                $input,
-                $expected,
-            )
+            test_transform($input, $expected)
         }
     };
 }
